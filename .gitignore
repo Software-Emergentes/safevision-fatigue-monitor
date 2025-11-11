@@ -1,0 +1,16 @@
+# Ignorar entorno virtual
+venv/
+
+# Archivos temporales de Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.log
+
+# Configuraciones locales
+.env
+.DS_Store
+
+# Archivos de VSCode
+.vscode/
