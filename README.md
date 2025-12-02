@@ -45,7 +45,7 @@ La alerta general mostrada en la ventana corresponde al mayor nivel de riesgo de
 2. Conecta dos cámaras web.
 3. Ejecuta el script:
    ```powershell
-   python controller.py --cams 0,1
+   python controller.py --show-video --auto-start
    ```
 
 ## Personalización de umbrales

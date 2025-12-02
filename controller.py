@@ -1,20 +1,62 @@
+"""
+Backend Flask con WebSocket para sistema de detección de somnolencia
+Versión con visualización de cámaras opcional
+Envía alertas cada 20 segundos al frontend Flutter
+"""
 
+from flask import Flask, jsonify
+from flask_socketio import SocketIO, emit
+from flask_cors import CORS
+import argparse
 from collections import deque
-# Historial para suavizar y medir tendencia (solo para perfil)
-angle_history = deque(maxlen=15)  # ~0.5 segundos si procesas a 30 FPS
-# Historial para suavizar parpadeo (EAR)
-ear_low_history = deque(maxlen=5)  # más sensible
+import cv2
+import mediapipe as mp
+import numpy as np
+import time
+import threading
+from datetime import datetime
 
-# Ángulo entre tres puntos
+app = Flask(__name__)
+CORS(app)
+socketio = SocketIO(app, cors_allowed_origins="*")
+
+# MediaPipe utilities
+mp_face_mesh = mp.solutions.face_mesh
+mp_pose = mp.solutions.pose
+mp_drawing = mp.solutions.drawing_utils
+
+# Historial para suavizar
+angle_history = deque(maxlen=15)
+ear_low_history = deque(maxlen=5)
+
+# Índices de puntos del ojo
+LEFT_EYE = [33, 160, 158, 133, 153, 144]
+RIGHT_EYE = [362, 385, 387, 263, 373, 380]
+
+# Estado global del sistema
+system_state = {
+    'last_alert': None,
+    'alert_history': [],
+    'is_running': False,
+    'last_update': None,
+    'show_video': False  # Nueva opción para mostrar video
+}
+
+# Timer para envío de alertas (cada 20 segundos)
+alert_timer = {'last_sent': 0, 'interval': 20}
+
+
 def calculate_angle(a, b, c):
+    """Calcula ángulo entre tres puntos"""
     a, b, c = np.array(a), np.array(b), np.array(c)
     ba = a - b
     bc = c - b
     cos_angle = np.dot(ba, bc) / (np.linalg.norm(ba) * np.linalg.norm(bc))
     return np.degrees(np.arccos(np.clip(cos_angle, -1.0, 1.0)))
 
-# Detección de somnolencia en perfil usando landmarks de FaceMesh
+
 def detect_profile_drowsiness(face_landmarks, side="left"):
+    """Detección de somnolencia en perfil"""
     if side == "left":
         ear_idx = 234
     else:
@@ -27,27 +69,35 @@ def detect_profile_drowsiness(face_landmarks, side="left"):
     angle = calculate_angle(ear, nose, chin)
     angle_history.append(angle)
     smoothed_angle = np.mean(angle_history)
+    
     if len(angle_history) > 5:
         delta = angle_history[-1] - angle_history[0]
     else:
         delta = 0
-    # ALERTA si el ángulo suavizado es mayor a -130 (más cercano a 0)
+
     if smoothed_angle < -150:
         state = "NORMAL"
         color = (0, 255, 0)
+        level = "low"
     elif -150 <= smoothed_angle < -130:
         state = "ALERTA BAJA"
         color = (0, 255, 255)
+        level = "low"
     elif smoothed_angle >= -130:
         state = "ALERTA ALTA"
         color = (0, 0, 255)
-    # Si el ángulo disminuye rápido, aumentar alerta
+        level = "high"
+
     if delta < -10 and smoothed_angle < 130:
         state = "ALERTA ALTA"
         color = (0, 0, 255)
-    return state, color, smoothed_angle
-# Calcula el EAR (Eye Aspect Ratio) para un ojo
+        level = "high"
+        
+    return state, color, smoothed_angle, level
+
+
 def eye_aspect_ratio(eye_landmarks):
+    """Calcula el EAR (Eye Aspect Ratio)"""
     A = np.linalg.norm(eye_landmarks[1] - eye_landmarks[5])
     B = np.linalg.norm(eye_landmarks[2] - eye_landmarks[4])
     C = np.linalg.norm(eye_landmarks[0] - eye_landmarks[3])
@@ -55,347 +105,371 @@ def eye_aspect_ratio(eye_landmarks):
         return 0.0
     return (A + B) / (2.0 * C)
 
-# Nivel de alerta por EAR
+
 def get_ear_alert_level(ear):
+    """Nivel de alerta por EAR"""
     if ear > 0.25:
-        return "NORMAL", (0, 255, 0)
+        return "NORMAL", (0, 255, 0), "low"
     elif 0.20 < ear <= 0.25:
-        return "ALERTA BAJA", (0, 255, 255)
+        return "ALERTA BAJA", (0, 255, 255), "low"
     elif 0.15 < ear <= 0.20:
-        return "ALERTA MEDIA", (0, 165, 255)
+        return "ALERTA MEDIA", (0, 165, 255), "medium"
     else:
-        return "ALERTA ALTA", (0, 0, 255)
-
-# Calcula el ángulo entre tres puntos (para perfil)
-def calculate_profile_angle(a, b, c):
-    a = np.array(a)
-    b = np.array(b)
-    c = np.array(c)
-    ba = a - b
-    bc = c - b
-    cos_angle = np.dot(ba, bc) / (np.linalg.norm(ba) * np.linalg.norm(bc))
-    angle = np.arccos(np.clip(cos_angle, -1.0, 1.0))
-    return np.degrees(angle)
-import argparse
-from collections import deque
-import winsound
-import cv2
-import mediapipe as mp
-import numpy as np
-import time
-
-# MediaPipe utilities
-mp_face_mesh = mp.solutions.face_mesh
-mp_pose = mp.solutions.pose
-mp_drawing = mp.solutions.drawing_utils
+        return "ALERTA ALTA", (0, 0, 255), "high"
 
 
-# Función para calcular inclinación frontal de la cabeza (arriba-abajo)
-def calculate_head_tilt_vertical(landmarks):
-    """
-    Calcula la inclinación vertical de la cabeza usando puntos del rostro.
-    Retorna un valor donde valores negativos indican cabeza hacia abajo (somnolencia).
-    """
-    # Usar puntos de la nariz y de la barbilla para determinar inclinación
-    nose = landmarks[1]  # Punta de la nariz (índice 1 en FaceMesh)
-    chin = landmarks[152]  # Barbilla (índice 152 en FaceMesh)
+def create_alert_object(alert_state, alert_level, camera_source, ear_value=None, tilt_value=None):
+    """Crea objeto de alerta para enviar al frontend"""
+    alert_types = {
+        "NORMAL": "Estado Normal",
+        "ALERTA BAJA": "Señales Leves de Somnolencia",
+        "ALERTA MEDIA": "Somnolencia Moderada",
+        "ALERTA ALTA": "Somnolencia Crítica"
+    }
     
-    # Diferencia vertical: si chin es más bajo que nose, es negativo (cabeza abajo)
-    tilt = nose[1] - chin[1]
-    return tilt
-
-
-def calculate_head_tilt_profile(pose_landmarks):
-    """
-    Calcula la inclinación de la cabeza en vista de perfil.
-    Usa hombro, oído y cadera para determinar si la cabeza está hacia adelante.
-    """
-    # Usar oído (ear) y hombro para determinar inclinación
-    left_ear = pose_landmarks[3]  # Left ear
-    right_ear = pose_landmarks[4]  # Right ear
-    left_shoulder = pose_landmarks[11]  # Left shoulder
-    right_shoulder = pose_landmarks[12]  # Right shoulder
+    messages = {
+        "NORMAL": "El conductor está alerta y atento",
+        "ALERTA BAJA": "Detectadas primeras señales de cansancio",
+        "ALERTA MEDIA": "Se recomienda tomar un descanso pronto",
+        "ALERTA ALTA": "¡ATENCIÓN! Riesgo crítico de microsueño"
+    }
     
-    # Calcular promedio
-    ear_y = (left_ear.y + right_ear.y) / 2
-    shoulder_y = (left_shoulder.y + right_shoulder.y) / 2
-    
-    # Si la oreja está más abajo que el hombro, la cabeza está hacia adelante
-    tilt = shoulder_y - ear_y
-    return tilt
+    return {
+        'id': f"alert_{int(time.time() * 1000)}",
+        'timestamp': datetime.now().isoformat(),
+        'level': alert_level,
+        'state': alert_state,
+        'type': alert_types.get(alert_state, "Alerta"),
+        'message': messages.get(alert_state, "Estado del conductor"),
+        'camera': camera_source,
+        'metrics': {
+            'ear': round(ear_value, 3) if ear_value else None,
+            'tilt': round(tilt_value, 2) if tilt_value else None
+        }
+    }
 
 
-# Función para determinar nivel de alerta por inclinación de cabeza (vista frontal)
-def get_head_tilt_alert_level_frontal(tilt_value):
-    """
-    Detecta somnolencia por inclinación de cabeza en vista frontal.
-    tilt_value positivo significa cabeza hacia abajo (somnolencia).
-    """
-    if tilt_value < 15:
-        return "NORMAL", (0, 255, 0)  # Verde - Cabeza erguida
-    elif 15 <= tilt_value < 30:
-        return "ALERTA BAJA", (0, 255, 255)  # Amarillo - Leve inclinación
-    elif 30 <= tilt_value < 50:
-        return "ALERTA MEDIA", (0, 165, 255)  # Naranja - Inclinación media
-    else:
-        return "ALERTA ALTA", (0, 0, 255)  # Rojo - Cabeza muy inclinada
-
-
-# Función para determinar nivel de alerta por inclinación de cabeza (vista de perfil)
-def get_head_tilt_alert_level_profile(tilt_value):
-    """
-    Detecta somnolencia por inclinación de cabeza en vista de perfil.
-    tilt_value positivo significa cabeza hacia adelante (somnolencia).
-    """
-    if tilt_value < 0.05:
-        return "NORMAL", (0, 255, 0)  # Verde - Postura correcta
-    elif 0.05 <= tilt_value < 0.10:
-        return "ALERTA BAJA", (0, 255, 255)  # Amarillo - Leve inclinación
-    elif 0.10 <= tilt_value < 0.15:
-        return "ALERTA MEDIA", (0, 165, 255)  # Naranja - Inclinación media
-    else:
-        return "ALERTA ALTA", (0, 0, 255)  # Rojo - Cabeza muy inclinada hacia adelante
-
-
-# Índices de puntos del ojo (MediaPipe FaceMesh) - usado para referencia
-LEFT_EYE = [33, 160, 158, 133, 153, 144]
-RIGHT_EYE = [362, 385, 387, 263, 373, 380]
-
-
-def open_cameras(indices):
-    """Intenta abrir múltiples cámaras. Devuelve lista de (index, VideoCapture) abiertas."""
-    caps = []
-    for i in indices:
-        cap = cv2.VideoCapture(i)
-        if cap.isOpened():
-            print(f"✅ Cámara {i} iniciada.")
-            caps.append((i, cap))
-        else:
-            print(f"No se pudo abrir la cámara {i}.")
-    return caps
-
-
-def process_frame(frame, face_mesh, pose, camera_id):
-    """
-    Procesa frame para detección de somnolencia por inclinación de cabeza.
-    camera_id: 0 = vista frontal, 1 = vista de perfil
-    Devuelve frame anotado y nivel de alerta.
-    """
+def process_frame_for_alerts(frame, face_mesh, pose, camera_id):
+    """Procesa frame y retorna datos de alerta + frame anotado"""
     frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-    alert = "SIN DETECCION"
-    alert_color = (255, 255, 255)
-
-    if camera_id == 0:
-        cv2.putText(frame, "VISTA FRONTAL", (10, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
-    else:
-        cv2.putText(frame, "VISTA PERFIL", (10, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
-
-    pose_results = pose.process(frame_rgb)
-    face_results = face_mesh.process(frame_rgb)
     h, w, _ = frame.shape
+    
     alert_pose = "SIN DETECCION"
-    color_pose = (255, 255, 255)
     alert_ear = "SIN DETECCION"
-    color_ear = (255, 255, 255)
-    tilt = None
-    ear = None
+    level_pose = "low"
+    level_ear = "low"
+    ear_value = None
+    tilt_value = None
+    
+    # Frame anotado para visualización
+    annotated_frame = frame.copy()
 
-    # --- OJOS (EAR) ---
+    # Detectar EAR (ojos)
+    face_results = face_mesh.process(frame_rgb)
     if face_results.multi_face_landmarks:
         face_landmarks = face_results.multi_face_landmarks[0]
         face_points = np.array([[p.x * w, p.y * h] for p in face_landmarks.landmark])
+        
         left_eye = face_points[LEFT_EYE]
         right_eye = face_points[RIGHT_EYE]
         left_EAR = eye_aspect_ratio(left_eye)
         right_EAR = eye_aspect_ratio(right_eye)
-        ear = (left_EAR + right_EAR) / 2.0
-        # Más sensible: umbral 0.22 y solo 3 frames bajos
-        ear_low_history.append(ear < 0.22)
+        ear_value = (left_EAR + right_EAR) / 2.0
+        
+        ear_low_history.append(ear_value < 0.22)
         if sum(ear_low_history) >= 3:
-            alert_ear, color_ear = get_ear_alert_level(ear)
+            alert_ear, color_ear, level_ear = get_ear_alert_level(ear_value)
         else:
-            alert_ear, color_ear = "NORMAL", (0, 255, 0)
-        for idx in LEFT_EYE + RIGHT_EYE:
-            cv2.circle(frame, tuple(face_points[idx].astype(int)), 2, (0, 255, 255), -1)
-        cv2.putText(frame, f"EAR: {ear:.2f}", (30, 55), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color_ear, 2)
+            alert_ear, color_ear, level_ear = "NORMAL", (0, 255, 0), "low"
+        
+        # Dibujar puntos de ojos
+        if system_state['show_video']:
+            for idx in LEFT_EYE + RIGHT_EYE:
+                cv2.circle(annotated_frame, tuple(face_points[idx].astype(int)), 2, (0, 255, 255), -1)
+            cv2.putText(annotated_frame, f"EAR: {ear_value:.2f}", (30, 55), 
+                       cv2.FONT_HERSHEY_SIMPLEX, 0.6, color_ear, 2)
 
-    # --- POSE/INCLINACION ---
+    # Detectar postura
+    pose_results = pose.process(frame_rgb)
+    
     if camera_id == 1 and face_results.multi_face_landmarks:
-        # PERFIL: usar FaceMesh y ángulo suavizado (sin hombros)
+        # Perfil
         face_landmarks = face_results.multi_face_landmarks[0]
         face_points = np.array([[p.x * w, p.y * h] for p in face_landmarks.landmark])
-        state, color, smoothed_angle = detect_profile_drowsiness(face_points, side="left")
-        alert_pose, color_pose = state, color
-        cv2.putText(frame, f"Angulo suavizado: {smoothed_angle:.1f}", (30, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
-        # Dibujar puntos clave
-        for idx in [1, 152, 234]:
-            cv2.circle(frame, tuple(face_points[idx].astype(int)), 5, (0, 255, 0), -1)
+        state, color_pose, smoothed_angle, level = detect_profile_drowsiness(face_points, side="left")
+        alert_pose = state
+        level_pose = level
+        tilt_value = smoothed_angle
+        
+        # Dibujar puntos clave en perfil
+        if system_state['show_video']:
+            for idx in [1, 152, 234]:
+                cv2.circle(annotated_frame, tuple(face_points[idx].astype(int)), 5, (0, 255, 0), -1)
+            cv2.putText(annotated_frame, f"Angulo: {smoothed_angle:.1f}", (30, 30), 
+                       cv2.FONT_HERSHEY_SIMPLEX, 0.6, color_pose, 2)
+        
     elif pose_results.pose_landmarks:
-        # FRONTAL: usar pose y diferencia vertical nariz-hombros
+        # Frontal
         landmarks = pose_results.pose_landmarks.landmark
-        nose = [landmarks[mp_pose.PoseLandmark.NOSE.value].x * w, landmarks[mp_pose.PoseLandmark.NOSE.value].y * h]
-        left_shoulder = [landmarks[mp_pose.PoseLandmark.LEFT_SHOULDER.value].x * w, landmarks[mp_pose.PoseLandmark.LEFT_SHOULDER.value].y * h]
-        right_shoulder = [landmarks[mp_pose.PoseLandmark.RIGHT_SHOULDER.value].x * w, landmarks[mp_pose.PoseLandmark.RIGHT_SHOULDER.value].y * h]
-        shoulder_mid = [(left_shoulder[0] + right_shoulder[0]) / 2, (left_shoulder[1] + right_shoulder[1]) / 2]
-        tilt = nose[1] - shoulder_mid[1]
-        if tilt < -140 :
-            alert_pose, color_pose = "NORMAL", (0, 255, 0)
-        elif -140 <= tilt < -130:
-            alert_pose, color_pose = "ALERTA BAJA", (0, 255, 255)
-        elif -130 <= tilt < -120:
-            alert_pose, color_pose = "ALERTA MEDIA", (0, 165, 255)
+        nose = [landmarks[mp_pose.PoseLandmark.NOSE.value].x * w, 
+                landmarks[mp_pose.PoseLandmark.NOSE.value].y * h]
+        left_shoulder = [landmarks[mp_pose.PoseLandmark.LEFT_SHOULDER.value].x * w,
+                        landmarks[mp_pose.PoseLandmark.LEFT_SHOULDER.value].y * h]
+        right_shoulder = [landmarks[mp_pose.PoseLandmark.RIGHT_SHOULDER.value].x * w,
+                         landmarks[mp_pose.PoseLandmark.RIGHT_SHOULDER.value].y * h]
+        shoulder_mid = [(left_shoulder[0] + right_shoulder[0]) / 2,
+                       (left_shoulder[1] + right_shoulder[1]) / 2]
+        tilt_value = nose[1] - shoulder_mid[1]
+        
+        if tilt_value < -140:
+            alert_pose, level_pose, color_pose = "NORMAL", "low", (0, 255, 0)
+        elif -140 <= tilt_value < -130:
+            alert_pose, level_pose, color_pose = "ALERTA BAJA", "low", (0, 255, 255)
+        elif -130 <= tilt_value < -120:
+            alert_pose, level_pose, color_pose = "ALERTA MEDIA", "medium", (0, 165, 255)
         else:
-            alert_pose, color_pose = "ALERTA ALTA", (0, 0, 255)
-        # Dibujar puntos
-        cv2.circle(frame, tuple(np.array(nose, dtype=int)), 5, (0, 255, 0), -1)
-        cv2.circle(frame, tuple(np.array(left_shoulder, dtype=int)), 5, (255, 0, 0), -1)
-        cv2.circle(frame, tuple(np.array(right_shoulder, dtype=int)), 5, (255, 0, 0), -1)
-        mp_drawing.draw_landmarks(frame, pose_results.pose_landmarks, mp_pose.POSE_CONNECTIONS)
-        cv2.putText(frame, f"Inclinacion: {tilt:.1f}", (30, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+            alert_pose, level_pose, color_pose = "ALERTA ALTA", "high", (0, 0, 255)
+        
+        # Dibujar pose
+        if system_state['show_video']:
+            cv2.circle(annotated_frame, tuple(np.array(nose, dtype=int)), 5, (0, 255, 0), -1)
+            cv2.circle(annotated_frame, tuple(np.array(left_shoulder, dtype=int)), 5, (255, 0, 0), -1)
+            cv2.circle(annotated_frame, tuple(np.array(right_shoulder, dtype=int)), 5, (255, 0, 0), -1)
+            mp_drawing.draw_landmarks(annotated_frame, pose_results.pose_landmarks, mp_pose.POSE_CONNECTIONS)
+            cv2.putText(annotated_frame, f"Inclinacion: {tilt_value:.1f}", (30, 30), 
+                       cv2.FONT_HERSHEY_SIMPLEX, 0.6, color_pose, 2)
 
-    # --- ALERTA FINAL ---
-    levels = {"NORMAL": 0, "ALERTA BAJA": 1, "ALERTA MEDIA": 2, "ALERTA ALTA": 3, "SIN DETECCION": 0}
-    final_level = max(levels.get(alert_pose, 0), levels.get(alert_ear, 0))
-    if final_level == 0:
-        final_alert, final_color = "NORMAL", (0, 255, 0)
-    elif final_level == 1:
-        final_alert, final_color = "ALERTA BAJA", (0, 255, 255)
-    elif final_level == 2:
-        final_alert, final_color = "ALERTA MEDIA", (0, 165, 255)
-    else:
-        final_alert, final_color = "ALERTA ALTA", (0, 0, 255)
-
-    cv2.putText(frame, f"Estado: {final_alert}", (30, 90), cv2.FONT_HERSHEY_SIMPLEX, 0.7, final_color, 2)
-    return frame, final_alert
-
-
-def combine_alerts(alerts):
-    """Combina alertas de ambas cámaras en un nivel general de somnolencia."""
-    levels = {"NORMAL": 0, "ALERTA BAJA": 1, "ALERTA MEDIA": 2, "ALERTA ALTA": 3, "SIN DETECCION": 0}
-    max_level = max(levels.get(alert, 0) for alert in alerts)
-    if max_level == 0:
-        return "NORMAL", (0, 255, 0)
-    elif max_level == 1:
-        return "ALERTA BAJA", (0, 255, 255)
-    elif max_level == 2:
-        return "ALERTA MEDIA", (0, 165, 255)
-    else:
-        return "ALERTA ALTA", (0, 0, 255)
-
-
-def parse_cam_list(s):
-    """Parsea una lista separada por comas de índices de cámara, e.g. '0,1' -> [0,1]."""
-    parts = [p.strip() for p in s.split(",") if p.strip() != ""]
-    return [int(p) for p in parts]
+    # Combinar alertas
+    levels_map = {"NORMAL": 0, "ALERTA BAJA": 1, "ALERTA MEDIA": 2, "ALERTA ALTA": 3, "SIN DETECCION": 0}
+    final_level_num = max(levels_map.get(alert_pose, 0), levels_map.get(alert_ear, 0))
+    
+    level_to_str = {0: "low", 1: "low", 2: "medium", 3: "high"}
+    state_to_str = {0: "NORMAL", 1: "ALERTA BAJA", 2: "ALERTA MEDIA", 3: "ALERTA ALTA"}
+    
+    final_alert_state = state_to_str[final_level_num]
+    final_alert_level = level_to_str[final_level_num]
+    
+    # Agregar etiquetas al frame
+    if system_state['show_video']:
+        camera_label = "FRONTAL" if camera_id == 0 else "PERFIL"
+        cv2.putText(annotated_frame, camera_label, (10, 20), 
+                   cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
+        
+        # Estado final
+        color_map = {"NORMAL": (0, 255, 0), "ALERTA BAJA": (0, 255, 255), 
+                     "ALERTA MEDIA": (0, 165, 255), "ALERTA ALTA": (0, 0, 255)}
+        final_color = color_map.get(final_alert_state, (255, 255, 255))
+        cv2.putText(annotated_frame, f"Estado: {final_alert_state}", (30, 90), 
+                   cv2.FONT_HERSHEY_SIMPLEX, 0.7, final_color, 2)
+    
+    camera_name = "Cámara Frontal" if camera_id == 0 else "Cámara Perfil"
+    alert_obj = create_alert_object(final_alert_state, final_alert_level, camera_name, ear_value, tilt_value)
+    
+    return alert_obj, annotated_frame
 
 
-def main():
-
-    parser = argparse.ArgumentParser(description="Detección de ojos y postura para somnolencia en dos cámaras")
-    parser.add_argument("--cams", type=str, default="0,1",
-                        help="Índices de cámaras separados por coma. Ejemplo: --cams 0,1")
-    args = parser.parse_args()
-
-    cam_indices = parse_cam_list(args.cams)
-    if len(cam_indices) != 2:
-        print("Se requieren exactamente dos cámaras (e.g., --cams 0,1).")
+def camera_processing_thread(cam_indices):
+    """Hilo principal para procesar cámaras y enviar alertas"""
+    caps = []
+    
+    # Intentar abrir cámaras con configuración mejorada
+    for i in cam_indices:
+        cap = cv2.VideoCapture(i, cv2.CAP_DSHOW)  # Usar DirectShow en Windows
+        if not cap.isOpened():
+            cap = cv2.VideoCapture(i)  # Intentar método por defecto
+        
+        if cap.isOpened():
+            # Configurar cámara para mejor rendimiento
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+            cap.set(cv2.CAP_PROP_FPS, 30)
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)  # Reducir buffer para menos lag
+            caps.append((i, cap))
+            print(f"✅ Cámara {i} conectada")
+        else:
+            print(f"❌ No se pudo abrir cámara {i}")
+    
+    if len(caps) == 0:
+        print("⚠️ No se pudieron abrir ninguna cámara")
+        system_state['is_running'] = False
         return
+    
+    if len(caps) < 2:
+        print(f"⚠️ Solo se abrió {len(caps)} cámara de 2 esperadas")
 
-    caps = open_cameras(cam_indices)
-    if len(caps) != 2:
-        print("No se pudieron abrir ambas cámaras. Saliendo.")
-        return
-
-    # Configuración de suavizado de alertas
-    ALERT_LEVELS = ["NORMAL", "ALERTA BAJA", "ALERTA MEDIA", "ALERTA ALTA"]
-    alert_counters = [0, 0]  # Por cámara
-    alert_states = ["NORMAL", "NORMAL"]
-    alert_general_counter = 0
-    alert_general_state = "NORMAL"
-    FRAMES_TO_CONFIRM = 30  # Cuántos frames debe persistir el nuevo nivel para cambiar (más tiempo)
-
-    # Sonidos por nivel de alerta
-    ALERT_SOUNDS = {
-        "ALERTA BAJA": (800, 200),
-        "ALERTA MEDIA": (1000, 200),
-        "ALERTA ALTA": (1200, 400)
-    }
-    last_sound_played = "NORMAL"
-    last_beep_time = 0
-    BEEP_INTERVAL = 0.7  # segundos entre beeps
-
-    # Crear modelos MediaPipe
-    with mp_face_mesh.FaceMesh(refine_landmarks=True) as face_mesh, \
-         mp_pose.Pose() as pose:
-        print("Presiona 'q' para salir.")
-        try:
-            while True:
-                frames = []
-                alerts = []
-
-                for idx, (cam_idx, cap) in enumerate(caps):
-                    ret, frame = cap.read()
-                    if not ret:
-                        print(f"Frame no disponible en cámara {cam_idx}")
-                        frame = np.zeros((480, 640, 3), dtype=np.uint8)
-
-                    annotated, alert = process_frame(frame, face_mesh, pose, camera_id=idx)
-                    frames.append(annotated)
-
-                    # Suavizado de alerta por cámara
-                    if alert == alert_states[idx]:
-                        alert_counters[idx] = 0
-                    else:
-                        alert_counters[idx] += 1
-                        if alert_counters[idx] >= FRAMES_TO_CONFIRM:
-                            alert_states[idx] = alert
-                            alert_counters[idx] = 0
-                    alerts.append(alert_states[idx])
-
-                # Concatenar frames horizontalmente
-                combined_frame = np.hstack(frames)
-
-                # Agregar alerta combinada (suavizada)
-                overall_alert, color = combine_alerts(alerts)
-                levels = {"NORMAL": 0, "ALERTA BAJA": 1, "ALERTA MEDIA": 2, "ALERTA ALTA": 3}
-                # Si el nuevo estado es menor o igual al actual, baja inmediatamente
-                if levels[overall_alert] <= levels[alert_general_state]:
-                    alert_general_state = overall_alert
-                    alert_general_counter = 0
-                else:
-                    alert_general_counter += 1
-                    if alert_general_counter >= FRAMES_TO_CONFIRM:
-                        alert_general_state = overall_alert
-                        alert_general_counter = 0
-
-
-                # Sonido constante mientras la alerta esté activa (no NORMAL)
-                import time as _time
-                now = _time.time()
-                if alert_general_state in ALERT_SOUNDS:
-                    if (now - last_beep_time > BEEP_INTERVAL):
-                        freq, dur = ALERT_SOUNDS[alert_general_state]
-                        winsound.Beep(freq, dur)
-                        last_beep_time = now
-                        last_sound_played = alert_general_state
-                else:
-                    last_sound_played = "NORMAL"
-                    last_beep_time = now  # reset beep timer so it doesn't beep immediately on next alert
-
-                cv2.putText(combined_frame, f"Alerta General: {alert_general_state}", (30, combined_frame.shape[0] - 30),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.8, color, 2)
-
-                cv2.imshow("Deteccion de Somnolencia", combined_frame)
-
-                # Salir con 'q'
-                if cv2.waitKey(1) & 0xFF == ord('q'):
+    with mp_face_mesh.FaceMesh(refine_landmarks=True, min_detection_confidence=0.5) as face_mesh, \
+         mp_pose.Pose(min_detection_confidence=0.5) as pose:
+        
+        system_state['is_running'] = True
+        print("✅ Sistema de detección iniciado")
+        
+        if system_state['show_video']:
+            print("🎥 Mostrando ventanas de video (presiona 'q' para cerrar)")
+        
+        frame_count = 0
+        
+        while system_state['is_running']:
+            alerts = []
+            annotated_frames = []
+            current_time = time.time()
+            
+            for idx, (cam_idx, cap) in enumerate(caps):
+                ret, frame = cap.read()
+                
+                if not ret:
+                    print(f"⚠️ No se pudo leer frame de cámara {cam_idx}")
+                    # Crear frame negro de placeholder
+                    frame = np.zeros((480, 640, 3), dtype=np.uint8)
+                    cv2.putText(frame, f"Camara {cam_idx} no disponible", (50, 240),
+                               cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
+                
+                alert, annotated = process_frame_for_alerts(frame, face_mesh, pose, camera_id=idx)
+                alerts.append(alert)
+                annotated_frames.append(annotated)
+            
+            # Mostrar video si está habilitado
+            if system_state['show_video'] and len(annotated_frames) > 0:
+                # Combinar frames horizontalmente
+                combined = np.hstack(annotated_frames) if len(annotated_frames) == 2 else annotated_frames[0]
+                cv2.imshow("Deteccion de Somnolencia", combined)
+                
+                key = cv2.waitKey(1) & 0xFF
+                if key == ord('q'):
+                    print("👋 Deteniendo detección por usuario")
+                    system_state['is_running'] = False
                     break
-        finally:
-            # Liberar todas las cámaras y ventanas
-            for _, cap in caps:
-                cap.release()
+            
+            # Enviar alerta cada 20 segundos
+            if current_time - alert_timer['last_sent'] >= alert_timer['interval']:
+                if alerts:
+                    # Tomar la alerta de mayor prioridad
+                    priority = {'high': 3, 'medium': 2, 'low': 1}
+                    main_alert = max(alerts, key=lambda x: priority.get(x['level'], 0))
+                    
+                    system_state['last_alert'] = main_alert
+                    system_state['last_update'] = datetime.now().isoformat()
+                    system_state['alert_history'].insert(0, main_alert)
+                    
+                    # Mantener solo las últimas 50 alertas
+                    system_state['alert_history'] = system_state['alert_history'][:50]
+                    
+                    # Emitir a través de WebSocket
+                    socketio.emit('new_alert', main_alert)
+                    print(f"📤 Alerta enviada: {main_alert['state']} - {main_alert['type']}")
+                    
+                    alert_timer['last_sent'] = current_time
+            
+            frame_count += 1
+            time.sleep(0.033)  # ~30 FPS
+        
+        # Cleanup
+        for _, cap in caps:
+            cap.release()
+        
+        if system_state['show_video']:
             cv2.destroyAllWindows()
+        
+        print("🛑 Sistema de detección detenido")
+
+
+# ===== ENDPOINTS API REST =====
+
+@app.route('/api/health', methods=['GET'])
+def health_check():
+    """Verificar estado del servidor"""
+    return jsonify({
+        'status': 'online',
+        'is_running': system_state['is_running'],
+        'last_update': system_state['last_update'],
+        'show_video': system_state['show_video']
+    })
+
+
+@app.route('/api/alerts/latest', methods=['GET'])
+def get_latest_alert():
+    """Obtener última alerta"""
+    if system_state['last_alert']:
+        return jsonify(system_state['last_alert'])
+    return jsonify({'message': 'No alerts yet'}), 404
+
+
+@app.route('/api/alerts/history', methods=['GET'])
+def get_alert_history():
+    """Obtener historial de alertas"""
+    return jsonify({
+        'alerts': system_state['alert_history'][:20],
+        'total': len(system_state['alert_history'])
+    })
+
+
+@app.route('/api/start', methods=['POST'])
+def start_detection():
+    """Iniciar detección de somnolencia"""
+    if not system_state['is_running']:
+        cam_indices = [0, 1]  # Configurar según necesidad
+        thread = threading.Thread(target=camera_processing_thread, args=(cam_indices,))
+        thread.daemon = True
+        thread.start()
+        return jsonify({'status': 'started', 'message': 'Detection system started'})
+    return jsonify({'status': 'already_running', 'message': 'System is already running'})
+
+
+@app.route('/api/stop', methods=['POST'])
+def stop_detection():
+    """Detener detección"""
+    system_state['is_running'] = False
+    return jsonify({'status': 'stopped', 'message': 'Detection system stopped'})
+
+
+# ===== EVENTOS WEBSOCKET =====
+
+@socketio.on('connect')
+def handle_connect():
+    """Cliente conectado"""
+    print('📱 Cliente Flutter conectado')
+    emit('connection_response', {'status': 'connected', 'message': 'Connected to drowsiness detection system'})
+
+
+@socketio.on('disconnect')
+def handle_disconnect():
+    """Cliente desconectado"""
+    print('📱 Cliente desconectado')
+
+
+@socketio.on('request_latest_alert')
+def handle_request_latest():
+    """Cliente solicita última alerta"""
+    if system_state['last_alert']:
+        emit('new_alert', system_state['last_alert'])
 
 
 if __name__ == '__main__':
-    main()
+    parser = argparse.ArgumentParser(description='Sistema de Detección de Somnolencia')
+    parser.add_argument('--show-video', action='store_true', 
+                       help='Mostrar ventanas de video de las cámaras')
+    parser.add_argument('--auto-start', action='store_true',
+                       help='Iniciar detección automáticamente al arrancar')
+    parser.add_argument('--cams', type=str, default='0,1',
+                       help='Índices de cámaras separados por coma (ej: 0,1)')
+    args = parser.parse_args()
+    
+    system_state['show_video'] = args.show_video
+    
+    print("🚀 Iniciando servidor de detección de somnolencia...")
+    print("📡 WebSocket activo en http://localhost:5000")
+    print("🔗 API REST disponible en http://localhost:5000/api/")
+    
+    if args.show_video:
+        print("🎥 Modo con visualización de video ACTIVADO")
+    else:
+        print("🔇 Modo servidor (sin video) - para producción")
+    
+    # Auto-iniciar detección si se especifica
+    if args.auto_start:
+        cam_indices = [int(x.strip()) for x in args.cams.split(',')]
+        print(f"▶️ Auto-iniciando detección con cámaras: {cam_indices}")
+        thread = threading.Thread(target=camera_processing_thread, args=(cam_indices,))
+        thread.daemon = True
+        thread.start()
+    
+    socketio.run(app, host='0.0.0.0', port=5000, debug=False)
